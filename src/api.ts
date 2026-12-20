@@ -5,11 +5,43 @@ const BASE_URL = process.env.ORTH_API_URL || "https://api.orthogonal.com/v1";
 interface ApiResponse<T = unknown> {
   success?: boolean;
   data?: T;
-  error?: string;
+  error?: unknown;
   price?: string;
   // Top-level response fields (some endpoints return data at root)
   results?: unknown[];
   [key: string]: unknown;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function formatErrorValue(value: unknown): string | undefined {
+  if (typeof value === "string") {
+    return value.trim() ? value : undefined;
+  }
+  if (value !== null && typeof value === "object") {
+    if (Array.isArray(value)) {
+      return value.length > 0 ? JSON.stringify(value) : undefined;
+    }
+    const obj = value as Record<string, unknown>;
+    const msg =
+      typeof obj.message === "string" && obj.message.trim()
+        ? obj.message
+        : undefined;
+    const code =
+      (typeof obj.code === "string" && obj.code.trim()) ||
+      typeof obj.code === "number"
+        ? String(obj.code)
+        : typeof obj.type === "string" && obj.type.trim()
+          ? obj.type
+          : undefined;
+    if (msg && code) return `${msg} (${code})`;
+    if (msg) return msg;
+    if (code && obj.message === undefined) return code;
+    return Object.keys(obj).length > 0 ? JSON.stringify(obj) : undefined;
+  }
+  return undefined;
 }
 
 export async function apiRequest<T = unknown>(
@@ -34,45 +66,71 @@ export async function apiRequest<T = unknown>(
   // Parse defensively: error responses (e.g. a bare 404) may return an empty
   // or non-JSON body, which would otherwise throw here and lose the status.
   const rawBody = await res.text();
-  let data: ApiResponse<T>;
+  let parsed: unknown = {};
   let bodyParsed = false;
   try {
-    data = (rawBody ? JSON.parse(rawBody) : {}) as ApiResponse<T>;
+    parsed = rawBody ? JSON.parse(rawBody) : {};
     bodyParsed = rawBody.length > 0;
   } catch {
-    data = {} as ApiResponse<T>;
+    parsed = {};
   }
 
-  if (!res.ok || data.success === false) {
+  const data = isPlainObject(parsed) ? (parsed as ApiResponse<T>) : undefined;
+
+  if (!res.ok || data?.success === false) {
     // Include more details in error message
-    let errorMsg = data.error || `API request failed with status ${res.status}`;
+    let errorMsg =
+      formatErrorValue(data?.error) ||
+      (typeof parsed === "string" && parsed.trim() ? parsed : undefined) ||
+      `API request failed with status ${res.status}`;
 
     // Add any additional error details from the response
-    if ((data as any).message) {
-      errorMsg += `: ${(data as any).message}`;
+    const topMessage = formatErrorValue(data?.message);
+    if (topMessage) {
+      errorMsg += `: ${topMessage}`;
     }
-    if ((data as any).data?.error) {
-      errorMsg += ` - ${(data as any).data.error}`;
-      if ((data as any).data?.message) {
-        errorMsg += `: ${(data as any).data.message}`;
+
+    const nestedData = isPlainObject(data?.data) ? data.data : undefined;
+    const nestedError = formatErrorValue(nestedData?.error);
+    const nestedMessage = formatErrorValue(nestedData?.message);
+    if (nestedError) {
+      errorMsg += ` - ${nestedError}`;
+      if (nestedMessage) {
+        errorMsg += `: ${nestedMessage}`;
       }
+    } else if (nestedData?.error && nestedMessage) {
+      errorMsg += ` - ${nestedMessage}`;
     }
+
     // Handle Hunter-style errors array
-    if (
-      (data as any).data?.errors &&
-      Array.isArray((data as any).data.errors)
-    ) {
-      const errors = (data as any).data.errors;
-      for (const err of errors) {
-        if (err.details) {
-          errorMsg += `\n  → ${err.details}`;
-        } else if (err.id) {
-          errorMsg += `\n  → ${err.id}: ${err.code || ""}`;
+    if (Array.isArray(nestedData?.errors)) {
+      for (const item of nestedData.errors) {
+        if (typeof item === "string" && item.trim()) {
+          errorMsg += `\n  → ${item}`;
+        } else if (isPlainObject(item)) {
+          const itemDetails = formatErrorValue(item.details);
+          if (itemDetails) {
+            errorMsg += `\n  → ${itemDetails}`;
+          } else if (
+            (typeof item.id === "string" && item.id.trim()) ||
+            typeof item.id === "number"
+          ) {
+            const itemCode =
+              typeof item.code === "string" || typeof item.code === "number"
+                ? String(item.code)
+                : "";
+            errorMsg += `\n  → ${item.id}: ${itemCode}`;
+          } else {
+            const itemMsg = formatErrorValue(item);
+            if (itemMsg) {
+              errorMsg += `\n  → ${itemMsg}`;
+            }
+          }
         }
       }
     }
-    if ((data as any).details) {
-      errorMsg += `\n  Details: ${JSON.stringify((data as any).details)}`;
+    if (data?.details) {
+      errorMsg += `\n  Details: ${JSON.stringify(data.details)}`;
     }
 
     // Attach the HTTP status so callers can branch on it reliably instead of
@@ -86,21 +144,21 @@ export async function apiRequest<T = unknown>(
     // Surface the self-correction hint the API attaches on contract violations
     // (missing/out-of-range params, upstream 4xx). Without this the run command
     // only sees `error.message` and the expected-schema diagnostics are lost.
-    if ((data as any)._orthogonal) {
-      err.orthogonal = (data as any)._orthogonal;
+    if (data?._orthogonal) {
+      err.orthogonal = data._orthogonal;
     }
     // Keep the full parsed error body too, so callers can render structured
     // diagnostics (missing / out_of_range) and emit machine-readable JSON.
-    // Only when the body actually parsed as JSON — otherwise a non-JSON body
-    // would surface as `{}` and mask the real error message.
-    if (bodyParsed) {
-      err.responseBody = data;
+    // Only when the body actually parsed as a non-null JSON object/array —
+    // otherwise a non-JSON or bare `null`/primitive body would mask the real error message.
+    if (bodyParsed && parsed !== null && typeof parsed === "object") {
+      err.responseBody = parsed;
     }
     throw err;
   }
 
   // Return the whole response, not just data field
-  return data as unknown as T;
+  return parsed as T;
 }
 
 export interface SearchResponse {
